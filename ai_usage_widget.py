@@ -1042,6 +1042,16 @@ class X11Shape:
             self.x11.XOpenDisplay.restype = ctypes.c_void_p
             self.x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
             self.x11.XFlush.argtypes = [ctypes.c_void_p]
+            self.x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            self.x11.XInternAtom.restype = ctypes.c_ulong
+            self.x11.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+                                                ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                                                ctypes.c_void_p, ctypes.c_int]
+            self.x11.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                                            ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+                                            ctypes.POINTER(ctypes.c_uint)]
+            self.x11.XFree.argtypes = [ctypes.c_void_p]
 
             class XRect(ctypes.Structure):
                 _fields_ = [("x", ctypes.c_short), ("y", ctypes.c_short),
@@ -1056,12 +1066,30 @@ class X11Shape:
         except Exception:
             self.ok = False
 
-    def apply(self, win, mask) -> bool:
+    def wrapper(self, win):
+        root, parent = self.ct.c_ulong(), self.ct.c_ulong()
+        children = self.ct.POINTER(self.ct.c_ulong)()
+        count = self.ct.c_uint()
+        ok = self.x11.XQueryTree(self.dpy, win.winfo_id(), self.ct.byref(root),
+                                 self.ct.byref(parent), self.ct.byref(children), self.ct.byref(count))
+        if children:
+            self.x11.XFree(children)
+        return parent.value if ok else None
+
+    def undecorate(self, wid):
+        """Solicita ao gerenciador X11 uma janela sem decoração, mas gerenciada."""
+        atom = self.x11.XInternAtom(self.dpy, b"_MOTIF_WM_HINTS", False)
+        hints = (self.ct.c_ulong * 5)(2, 0, 0, 0, 0)  # MWM_HINTS_DECORATIONS
+        self.x11.XChangeProperty(self.dpy, wid, atom, atom, 32, 0,
+                                 self.ct.cast(hints, self.ct.c_void_p), 5)
+        self.x11.XFlush(self.dpy)
+
+    def apply(self, win, mask, wid=None) -> bool:
         if not self.ok:
             return False
         try:
             win.update_idletasks()
-            wid = int(win.wm_frame(), 16)
+            wid = wid or int(win.wm_frame(), 16)
             W, H = mask.size
             px = mask.load()
             rects = []
@@ -1106,7 +1134,16 @@ class Surface:
         self.W = self.H = 0
         self.regions: list = []
         self.win = tk.Toplevel(app.root)
-        self.win.overrideredirect(True)
+        self._x11_window = None
+        if app.shaper.ok:
+            # O wrapper é criado pelo Tk ao mapear; é nele que o WM lê hints
+            # e a extensão SHAPE define o contorno da janela.
+            self.win.update_idletasks()
+            self._x11_window = app.shaper.wrapper(self.win)
+            if self._x11_window:
+                app.shaper.undecorate(self._x11_window)
+        else:
+            self.win.overrideredirect(True)
         self.win.title("AI Usage Widget")
         try:
             self.win.attributes("-alpha", float(app.cfg.get("opacity", 0.97)))
@@ -1163,7 +1200,7 @@ class Surface:
         elif sized:
             self.win.geometry(f"{W}x{H}")
         if sized:
-            self.app.shaper.apply(self.win, mask)
+            self.app.shaper.apply(self.win, mask, self._x11_window)
 
     def default_xy(self, sw, sh):
         return sw - self.W - round(24 * self.s), sh - self.H - round(60 * self.s)
@@ -1671,10 +1708,9 @@ class App:
         self.root.after(30_000, self._tick)
 
     def _keep_on_top(self):
-        # janelas override-redirect no X11 não recebem _NET_WM_STATE_ABOVE do WM;
-        # reerguemos periodicamente as fixadas.
+        # Em plataformas sem gerenciador X11, reforça o estado das janelas fixadas.
         for v in self.views:
-            if v.pos.get("pinned", True):
+            if not self.shaper.ok and v.pos.get("pinned", True):
                 try:
                     v.win.lift()
                 except Exception:
