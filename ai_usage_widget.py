@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 AI Usage Widget — mostra o consumo das janelas de 5h e semanal do Codex e do
-Claude Code num widget flutuante discreto. Roda em Linux (X11/XWayland) e
-Windows 10/11 usando só a biblioteca padrão do Python (tkinter + urllib).
+Claude Code num widget flutuante discreto. Roda em Linux (X11/XWayland),
+Windows 10/11 e macOS usando tkinter + Pillow.
 
 Fontes de dados (somente leitura; o widget nunca grava credenciais):
   * Claude Code: ~/.claude/.credentials.json  ->  GET api.anthropic.com/api/oauth/usage
@@ -23,6 +23,7 @@ import math
 import os
 import queue
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -34,6 +35,7 @@ from typing import Optional
 APP_NAME = "ai-usage-widget"
 VERSION = "1.0.0"
 IS_WIN = sys.platform.startswith("win")
+IS_MAC = sys.platform == "darwin"
 SINGLE_INSTANCE_PORT = 47831
 
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -655,7 +657,53 @@ def autostart_enabled() -> bool:
                 return True
         except OSError:
             return False
+    if IS_MAC:
+        return os.path.exists(_launchagent_path())
     return os.path.exists(_desktop_autostart_path())
+
+
+LAUNCH_AGENT_LABEL = "dev." + APP_NAME
+
+
+def _launchagent_path() -> str:
+    return os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents",
+                        f"{LAUNCH_AGENT_LABEL}.plist")
+
+
+def _launchctl(args: list[str]) -> None:
+    try:
+        subprocess.run(["launchctl", *args], capture_output=True, timeout=10)
+    except Exception:
+        pass
+
+
+def _write_launchagent(enable: bool) -> str:
+    path = _launchagent_path()
+    domain = f"gui/{os.getuid()}"
+    target = f"{domain}/{LAUNCH_AGENT_LABEL}"
+    if enable:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        from xml.sax.saxutils import escape
+        args = "\n".join(f"    <string>{escape(c)}</string>" for c in _launch_command())
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+                '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                '<plist version="1.0">\n<dict>\n'
+                f"  <key>Label</key><string>{LAUNCH_AGENT_LABEL}</string>\n"
+                "  <key>ProgramArguments</key>\n"
+                f"  <array>\n{args}\n  </array>\n"
+                "  <key>RunAtLoad</key><true/>\n"
+                "</dict>\n</plist>\n"
+            )
+        _launchctl(["bootout", target])          # recarrega se já estava registrado
+        _launchctl(["bootstrap", domain, path])
+    else:
+        _launchctl(["bootout", target])
+        if os.path.exists(path):
+            os.remove(path)
+    return path
 
 
 def _desktop_autostart_path() -> str:
@@ -679,6 +727,8 @@ def set_autostart(enable: bool) -> str:
                 except FileNotFoundError:
                     pass
         return r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\\" + APP_NAME
+    if IS_MAC:
+        return _write_launchagent(enable)
     path = _desktop_autostart_path()
     if enable:
         os.makedirs(os.path.dirname(path), exist_ok=True)
